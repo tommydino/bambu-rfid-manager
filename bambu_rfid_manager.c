@@ -75,6 +75,15 @@ static uint16_t read_le16(const uint8_t* p) {
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
 }
 
+static const char* classic_type_name(MfClassicType type) {
+    switch(type) {
+    case MfClassicTypeMini: return "Mini";
+    case MfClassicType1k: return "1K";
+    case MfClassicType4k: return "4K";
+    default: return "Unknown";
+    }
+}
+
 static void copy_ascii(char* out, size_t out_size, const uint8_t* in, size_t max_len) {
     size_t i = 0;
     while(i < max_len && i + 1 < out_size && in[i] >= 32 && in[i] <= 126) {
@@ -304,9 +313,8 @@ static void show_details(AppState* app) {
     furi_string_printf(
         app->message,
         "Bambu filament\n"
-        "RFID: 13.56 MHz\n"
-        "Tag: MIFARE Classic 1K\n"
-        "Standard: ISO 14443-A\n"
+        "Detected: %s %s\n"
+        "UID length: %u bytes\n"
         "Type: %s\n"
         "Variant: %s\n"
         "Color: %s\n"
@@ -318,6 +326,9 @@ static void show_details(AppState* app) {
         "Produced: %s\n"
         "UID: %02X%02X%02X%02X\n"
         "Library: %s\n",
+        nfc_device_get_protocol_name(nfc_device_get_protocol(app->device)),
+        classic_type_name(data->type),
+        (unsigned)uid_len,
         kind,
         material,
         filament ? filament->color_name : "Unknown",
@@ -477,8 +488,10 @@ static void show_write_preview(AppState* app) {
     size_t uid_len = 0;
     const uint8_t* uid = nfc_device_get_uid(app->device, &uid_len);
     furi_string_printf(
-        app->message, "MIFARE Classic 1K\n%s / %s\nUID: %02X%02X%02X%02X\nOwn same-UID target only",
-        material, color, uid_len == 4 ? uid[0] : 0, uid_len == 4 ? uid[1] : 0,
+        app->message, "%s %s\n%s / %s\nUID: %02X%02X%02X%02X\nOwn same-UID target only",
+        nfc_device_get_protocol_name(nfc_device_get_protocol(app->device)),
+        classic_type_name(data->type), material, color,
+        uid_len == 4 ? uid[0] : 0, uid_len == 4 ? uid[1] : 0,
         uid_len == 4 ? uid[2] : 0, uid_len == 4 ? uid[3] : 0);
     widget_reset(app->write_preview);
     widget_add_string_multiline_element(
