@@ -2,6 +2,8 @@
 
 Standalone `.fap` app for **official Flipper Zero firmware**. It scans Bambu spool tags directly, saves complete scans to a local filament library, shows filament details, and includes a guarded experimental data-block writer for a tag you own. It can also import scans saved by the stock NFC app.
 
+The supported tag technology is **13.56 MHz NFC / ISO 14443-A, MIFARE Classic 1K** with a 4-byte UID. The app now shows this tag type on the details screen and in the writing preview. Other RFID types, including 125 kHz tags, are not supported.
+
 ## Status
 
 | Function | Status |

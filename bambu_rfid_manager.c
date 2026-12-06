@@ -304,6 +304,9 @@ static void show_details(AppState* app) {
     furi_string_printf(
         app->message,
         "Bambu filament\n"
+        "RFID: 13.56 MHz\n"
+        "Tag: MIFARE Classic 1K\n"
+        "Standard: ISO 14443-A\n"
         "Type: %s\n"
         "Variant: %s\n"
         "Color: %s\n"
@@ -474,7 +477,7 @@ static void show_write_preview(AppState* app) {
     size_t uid_len = 0;
     const uint8_t* uid = nfc_device_get_uid(app->device, &uid_len);
     furi_string_printf(
-        app->message, "Source: %s\nColor: %s\nUID: %02X%02X%02X%02X\nOwn same-UID target only",
+        app->message, "MIFARE Classic 1K\n%s / %s\nUID: %02X%02X%02X%02X\nOwn same-UID target only",
         material, color, uid_len == 4 ? uid[0] : 0, uid_len == 4 ? uid[1] : 0,
         uid_len == 4 ? uid[2] : 0, uid_len == 4 ? uid[3] : 0);
     widget_reset(app->write_preview);
