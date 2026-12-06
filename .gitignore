@@ -1,5 +1,6 @@
 .ufbt/
-dist/
+dist/*
+!dist/bambu_rfid_manager.fap
 *.fap
 __pycache__/
 .vscode/
