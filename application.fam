@@ -1,0 +1,12 @@
+App(
+    appid="bambu_rfid_manager",
+    name="Bambu RFID Manager",
+    apptype=FlipperAppType.EXTERNAL,
+    entry_point="bambu_rfid_manager_app",
+    requires=["gui", "dialogs", "storage", "nfc"],
+    stack_size=4096,
+    fap_category="NFC",
+    fap_description="Bambu spool NFC library and experimental writer",
+    fap_author="tommydino",
+    fap_version=(0, 1),
+)
