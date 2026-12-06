@@ -8,5 +8,5 @@ App(
     fap_category="NFC",
     fap_description="Bambu spool NFC library and experimental writer",
     fap_author="tommydino",
-    fap_version=(0, 2),
+    fap_version=(0, 3),
 )

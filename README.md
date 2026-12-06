@@ -6,11 +6,12 @@ Standalone `.fap` app for **official Flipper Zero firmware**. It scans Bambu spo
 
 | Function | Status |
 | --- | --- |
-| Scan a Bambu MIFARE Classic 1K tag directly | Compiled; physical scanning untested |
-| Save a successful scan as `.nfc` | Compiled; device storage untested |
-| Open a saved Bambu MIFARE Classic 1K `.nfc` scan | Compiled; physical data untested |
-| Show type, variant, color, weight, temperature and production date | Compiled; physical data accuracy untested |
-| Save a scan to a UID-named local filament library | Compiled; device storage untested |
+| Scan a Bambu MIFARE Classic 1K tag directly | Physically tested by user |
+| Save a successful scan as `.nfc` and reopen it | Physically tested by user |
+| Show scrollable material details and Bambu color name | Physically tested by user |
+| Show named saved scans and choose a writing source | Physically tested by user |
+| Delete a saved scan after confirmation | Compiled and installed; physical operation untested |
+| Preview a source before placing a writing target | Compiled and installed; physical operation untested |
 | Write and read back data blocks 1–62 on a same-UID, writable target | Compiled; **physical operation untested** |
 | Program target UID or sector trailers | Not implemented |
 | Authenticate Bambu digital signature or create new signed filament metadata | Not implemented |
@@ -29,16 +30,18 @@ App and firmware API versions must match. If Flipper reports an incompatible app
 
 ## Scan and library
 
-1. Open Bambu RFID Manager and choose **Scan spool**. Hold your own Bambu spool tag near the Flipper until the read completes. Back cancels a scan.
-2. A recognized, complete scan is saved automatically under `/ext/apps_data/bambu_rfid_manager/<UID>.nfc`. **Save current scan** can save it again. Scanning the same UID replaces that library entry.
-3. **Filament library** opens saved entries; **Tag information** shows the current selection.
-4. To import an older scan, use Flipper's built-in **NFC → Read → Save**, then choose **Import NFC scan** in this app.
+The main menu contains **Read RFID Tag**, **Write RFID Tag**, **Clone RFID Tag**, **Filament Library**, **Saved Tags**, and **Settings**.
+
+1. Choose **Read RFID Tag**. Hold your own Bambu spool tag near the Flipper until the read completes. Back cancels a scan.
+2. A recognized scan opens a scrollable information screen with material, Bambu color name and hex code. Use Up/Down to read every field and Back to return to the menu.
+3. With Auto save enabled (default), the scan is saved under `/ext/apps_data/bambu_rfid_manager/<material>_<color>_<UID>.nfc`, for example `PLA_Basic_Red_F58120A3.nfc`. **Filament Library** and **Saved Tags** show descriptive labels even for older UID-only files. Select an entry in **Saved Tags** to view its details, use it as a writing source, or delete its saved copy. Deletion asks for confirmation and does not change the physical tag. Two spools with the same material and color remain distinct through the UID suffix.
+4. **Settings** toggles Auto save, saves the current scan manually, and imports older `.nfc` scans from Flipper's built-in NFC app.
 
 The direct scanner derives Bambu sector A keys from the detected 4-byte UID and reads all 16 sectors. The app rejects an incomplete scan or an unrecognized format. The writer additionally needs all data blocks and sector A keys. Do not publish `.nfc` dumps without checking their UID, keys, and identifying data.
 
 ## Experimental writing
 
-This is intended only for an owned, writable MIFARE Classic 1K target already configured with the same 4-byte UID and suitable sector authentication/access settings. Choose a library item, then **Write/clone (EXP)**. The app confirms the operation, reads the target, rejects a UID mismatch, writes non-trailer data blocks, and reads each block back. A failure can leave a partially written target. It does not provision the UID, modify sector trailers, or prove AMS compatibility. Re-scan the entire target in the built-in NFC app and compare it before trying it in an AMS.
+**Write RFID Tag** opens the Filament Library: choose a saved scan, check its material, color and UID, place your target tag against Flipper, then select **Place target** and confirm **Write**. **Clone RFID Tag** reads a source spool directly and shows the same preview before writing. Both require an owned, writable MIFARE Classic 1K target already configured with the same 4-byte UID and sector A keys. The app rejects a UID mismatch, missing sectors or write-protected data blocks **before writing**. It skips identical blocks, writes changed non-trailer data blocks, and reads each written block back. A later failure can still leave a partially written target. It does not provision the UID or modify sector trailers. A blank magic tag with factory keys is not yet a supported target. A successful data write **does not mean a complete clone or AMS acceptance**: target sector settings may differ from the source. Re-scan the entire target in the built-in NFC app and compare it before trying it in an AMS.
 
 ## Build
 
@@ -54,7 +57,7 @@ The result is `dist/bambu_rfid_manager.fap`. GitHub Actions builds on pushes and
 
 ## Prior work and licensing
 
-This app is licensed under **GPL-3.0**. Its `bambu_keys.c` key derivation is adapted from [`uzyn/flipper-bambu`](https://github.com/uzyn/flipper-bambu), copyright U-Zyn Chua, also GPL-3.0. The app uses publicly documented Bambu block positions from the community's [`RFID Tag Guide`](https://github.com/Bambu-Research-Group/RFID-Tag-Guide) and the official [Flipper NFC SDK](https://github.com/flipperdevices/flipperzero-firmware/tree/dev/lib/nfc). The existing parser plugin is distributed as `.fal` and remains a useful companion for viewing scans inside Flipper's built-in NFC app.
+This app is licensed under **GPL-3.0**. Its `bambu_keys.c` key derivation and `bambu_filaments.h` color-name table are adapted from [`uzyn/flipper-bambu`](https://github.com/uzyn/flipper-bambu), copyright U-Zyn Chua, also GPL-3.0. The filament data credits [`queengooborg/Bambu-Lab-RFID-Library`](https://github.com/queengooborg/Bambu-Lab-RFID-Library). The app uses publicly documented Bambu block positions from the community's [`RFID Tag Guide`](https://github.com/Bambu-Research-Group/RFID-Tag-Guide) and the official [Flipper NFC SDK](https://github.com/flipperdevices/flipperzero-firmware/tree/dev/lib/nfc). The existing parser plugin is distributed as `.fal` and remains a useful companion for viewing scans inside Flipper's built-in NFC app.
 
 ## Test record
 

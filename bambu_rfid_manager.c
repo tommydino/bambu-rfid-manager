@@ -3,8 +3,10 @@
 #include <gui/view_dispatcher.h>
 #include <gui/modules/submenu.h>
 #include <gui/modules/widget.h>
+#include <gui/modules/text_box.h>
 #include <dialogs/dialogs.h>
 #include <storage/storage.h>
+#include <flipper_format/flipper_format.h>
 #include <nfc/nfc_device.h>
 #include <nfc/nfc.h>
 #include <nfc/nfc_poller.h>
@@ -12,29 +14,53 @@
 #include <nfc/protocols/mf_classic/mf_classic_poller.h>
 #include <nfc/protocols/mf_classic/mf_classic_poller_sync.h>
 #include <string.h>
+#include <stdio.h>
 #include "bambu_keys.h"
+#include "bambu_filaments.h"
 
 #define LIBRARY_DIR EXT_PATH("apps_data/bambu_rfid_manager")
+#define SETTINGS_PATH LIBRARY_DIR "/settings.ff"
 #define NFC_DIR EXT_PATH("nfc")
 
-typedef enum { MenuScan, MenuSave, MenuImport, MenuLibrary, MenuDetails, MenuWrite, MenuHelp } MenuItem;
+typedef enum {
+    MenuRead,
+    MenuWrite,
+    MenuClone,
+    MenuLibrary,
+    MenuSavedTags,
+    MenuSettings,
+} MenuItem;
+typedef enum { SettingAutoSave, SettingSaveCurrent, SettingImport, SettingAbout } SettingItem;
+typedef enum { SavedView, SavedWrite, SavedDelete } SavedAction;
 typedef enum { ScanEventSuccess = 1, ScanEventFailed, ScanEventUnsupported } ScanEvent;
 
 typedef struct {
     ViewDispatcher* dispatcher;
     Submenu* menu;
+    Submenu* settings_menu;
+    Submenu* saved_menu;
     Widget* scan_view;
+    Widget* write_preview;
+    TextBox* details_view;
     DialogsApp* dialogs;
     Storage* storage;
     NfcDevice* device;
     FuriString* path;
     FuriString* message;
     bool loaded;
+    bool last_scan_saved;
+    bool auto_save;
+    bool clone_after_scan;
     Nfc* nfc;
     NfcPoller* poller;
     MfClassicDeviceKeys* scan_keys;
     uint8_t next_sector;
+    uint8_t current_view;
 } AppState;
+
+static void show_details(AppState* app);
+static void write_clone(AppState* app);
+static void show_write_preview(AppState* app);
 
 static void show_message(AppState* app, const char* title, const char* body) {
     DialogMessage* dialog = dialog_message_alloc();
@@ -73,17 +99,76 @@ static bool valid_bambu(const MfClassicData* data) {
     return true;
 }
 
+static void describe_filament(const MfClassicData* data, char* type, size_t type_len,
+                              char* color, size_t color_len) {
+    char variant_id[8];
+    copy_ascii(type, type_len, data->block[4].data, 16);
+    copy_ascii(variant_id, sizeof(variant_id), data->block[1].data, 7);
+    const BambuFilamentInfo* filament = bambu_lookup_filament(variant_id);
+    if(filament) {
+        snprintf(color, color_len, "%s", filament->color_name);
+    } else {
+        const uint8_t* rgb = data->block[5].data;
+        snprintf(color, color_len, "#%02X%02X%02X", rgb[0], rgb[1], rgb[2]);
+    }
+}
+
+static bool library_item_loader(
+    FuriString* path, void* context, uint8_t** icon, FuriString* item_name) {
+    UNUSED(context);
+    UNUSED(icon);
+    NfcDevice* item = nfc_device_alloc();
+    if(nfc_device_load(item, furi_string_get_cstr(path)) &&
+       nfc_device_get_protocol(item) == NfcProtocolMfClassic) {
+        const MfClassicData* data = nfc_device_get_data(item, NfcProtocolMfClassic);
+        if(valid_bambu(data)) {
+            char type[17], color[40];
+            describe_filament(data, type, sizeof(type), color, sizeof(color));
+            furi_string_printf(item_name, "%s %s", type, color);
+        }
+    }
+    nfc_device_free(item);
+    return false;
+}
+
 static bool save_current(AppState* app) {
     if(!app->loaded) return false;
     size_t uid_len = 0;
     const uint8_t* uid = nfc_device_get_uid(app->device, &uid_len);
     if(!uid || uid_len != 4) return false;
-    furi_string_printf(
-        app->message,
-        LIBRARY_DIR "/%02X%02X%02X%02X.nfc",
-        uid[0], uid[1], uid[2], uid[3]);
+    const MfClassicData* data = nfc_device_get_data(app->device, NfcProtocolMfClassic);
+    char type[17], color[40], filename[80];
+    describe_filament(data, type, sizeof(type), color, sizeof(color));
+    snprintf(filename, sizeof(filename), "%s_%s_%02X%02X%02X%02X",
+             type, color, uid[0], uid[1], uid[2], uid[3]);
+    for(size_t i = 0; filename[i]; i++) {
+        char c = filename[i];
+        if(!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+             (c >= '0' && c <= '9') || c == '_' || c == '-')) {
+            filename[i] = '_';
+        }
+    }
+    furi_string_printf(app->message, LIBRARY_DIR "/%s.nfc", filename);
     storage_common_mkdir(app->storage, LIBRARY_DIR);
     return nfc_device_save(app->device, furi_string_get_cstr(app->message));
+}
+
+static void load_settings(AppState* app) {
+    app->auto_save = true;
+    FlipperFormat* settings = flipper_format_file_alloc(app->storage);
+    if(flipper_format_file_open_existing(settings, SETTINGS_PATH)) {
+        flipper_format_read_bool(settings, "AutoSave", &app->auto_save, 1);
+    }
+    flipper_format_free(settings);
+}
+
+static bool store_settings(AppState* app) {
+    storage_common_mkdir(app->storage, LIBRARY_DIR);
+    FlipperFormat* settings = flipper_format_file_alloc(app->storage);
+    bool ok = flipper_format_file_open_always(settings, SETTINGS_PATH) &&
+              flipper_format_write_bool(settings, "AutoSave", &app->auto_save, 1);
+    flipper_format_free(settings);
+    return ok;
 }
 
 static NfcCommand scan_callback(NfcGenericEvent event, void* context) {
@@ -145,6 +230,7 @@ static void start_scan(AppState* app) {
     app->nfc = nfc_alloc();
     app->poller = nfc_poller_alloc(app->nfc, NfcProtocolMfClassic);
     view_dispatcher_switch_to_view(app->dispatcher, 1);
+    app->current_view = 1;
     nfc_poller_start(app->poller, scan_callback, app);
 }
 
@@ -153,15 +239,14 @@ static bool scan_event_callback(void* context, uint32_t event) {
     if(event < ScanEventSuccess || event > ScanEventUnsupported) return false;
     stop_scan(app);
     view_dispatcher_switch_to_view(app->dispatcher, 0);
+    app->current_view = 0;
     if(event == ScanEventSuccess) {
         const MfClassicData* data = nfc_device_get_data(app->device, NfcProtocolMfClassic);
         app->loaded = valid_bambu(data);
         if(app->loaded) {
-            if(save_current(app)) {
-                show_message(app, "Scan saved", "Bambu tag added to library");
-            } else {
-                show_message(app, "Scan read", "Save failed: check SD card");
-            }
+            app->last_scan_saved = app->auto_save && save_current(app);
+            if(app->clone_after_scan) show_write_preview(app);
+            else show_details(app);
         } else {
             show_message(app, "Not Bambu", "Tag incomplete or format unrecognized");
         }
@@ -170,14 +255,19 @@ static bool scan_event_callback(void* context, uint32_t event) {
     } else {
         show_message(app, "Scan failed", "Hold spool tag steady and retry");
     }
+    app->clone_after_scan = false;
     return true;
 }
 
-static bool pick_file(AppState* app, const char* base) {
+static bool pick_file(AppState* app, const char* base, bool show_names) {
     DialogsFileBrowserOptions options;
     dialog_file_browser_set_basic_options(&options, ".nfc", NULL);
     options.base_path = base;
     options.skip_assets = true;
+    if(show_names) {
+        options.item_loader_callback = library_item_loader;
+        options.item_loader_context = app;
+    }
     furi_string_set(app->path, base);
     if(!dialog_file_browser_show(app->dialogs, app->path, app->path, &options)) return false;
     nfc_device_clear(app->device);
@@ -202,29 +292,55 @@ static void show_details(AppState* app) {
         return;
     }
     const MfClassicData* data = nfc_device_get_data(app->device, NfcProtocolMfClassic);
-    char material[17], kind[17], date[17];
+    size_t uid_len = 0;
+    const uint8_t* uid = nfc_device_get_uid(app->device, &uid_len);
+    char material[17], kind[17], date[17], variant_id[8];
+    copy_ascii(variant_id, sizeof(variant_id), data->block[1].data, 7);
+    const BambuFilamentInfo* filament = bambu_lookup_filament(variant_id);
     copy_ascii(material, sizeof(material), data->block[4].data, 16);
     copy_ascii(kind, sizeof(kind), data->block[2].data, 16);
     copy_ascii(date, sizeof(date), data->block[12].data, 16);
     const uint8_t* color = data->block[5].data;
     furi_string_printf(
         app->message,
-        "%s / %s\n#%02X%02X%02X  %ug\nNozzle %u-%u C\nDry %u C / %uh\n%s",
+        "Bambu filament\n"
+        "Type: %s\n"
+        "Variant: %s\n"
+        "Color: %s\n"
+        "Hex: #%02X%02X%02X\n"
+        "Code: %s\n"
+        "Weight: %u g\n"
+        "Nozzle: %u-%u C\n"
+        "Dry: %u C / %u h\n"
+        "Produced: %s\n"
+        "UID: %02X%02X%02X%02X\n"
+        "Library: %s\n",
         kind,
         material,
+        filament ? filament->color_name : "Unknown",
         color[0], color[1], color[2],
+        filament ? filament->filament_code : variant_id,
         read_le16(&color[4]),
         read_le16(&data->block[6].data[10]),
         read_le16(&data->block[6].data[8]),
         read_le16(&data->block[6].data[0]),
         read_le16(&data->block[6].data[2]),
-        date);
-    show_message(app, "Filament", furi_string_get_cstr(app->message));
+        date,
+        uid_len == 4 ? uid[0] : 0,
+        uid_len == 4 ? uid[1] : 0,
+        uid_len == 4 ? uid[2] : 0,
+        uid_len == 4 ? uid[3] : 0,
+        app->last_scan_saved ? "saved" : "not saved");
+    text_box_set_text(app->details_view, furi_string_get_cstr(app->message));
+    text_box_set_focus(app->details_view, TextBoxFocusStart);
+    view_dispatcher_switch_to_view(app->dispatcher, 2);
+    app->current_view = 2;
 }
 
 static void import_dump(AppState* app) {
-    if(!pick_file(app, NFC_DIR)) return;
-    if(save_current(app)) {
+    if(!pick_file(app, NFC_DIR, false)) return;
+    app->last_scan_saved = save_current(app);
+    if(app->last_scan_saved) {
         show_message(app, "Saved", "Added to filament library");
     } else {
         show_message(app, "Save failed", "Check SD card and free space");
@@ -257,7 +373,7 @@ static void write_clone(AppState* app) {
     }
     DialogMessage* confirm = dialog_message_alloc();
     dialog_message_set_header(confirm, "Experimental write", 64, 2, AlignCenter, AlignTop);
-    dialog_message_set_text(confirm, "Own UID-matched tag only.\nMay damage tag data.", 64, 29, AlignCenter, AlignCenter);
+    dialog_message_set_text(confirm, "Place own UID-matched tag.\nWrite data blocks?", 64, 29, AlignCenter, AlignCenter);
     dialog_message_set_buttons(confirm, "Cancel", NULL, "Write");
     DialogMessageButton answer = dialog_message_show(app->dialogs, confirm);
     dialog_message_free(confirm);
@@ -283,14 +399,42 @@ static void write_clone(AppState* app) {
         show_message(app, "Read failed", "Target keys may differ");
         goto cleanup;
     }
+    for(uint8_t sector = 0; sector < 16; sector++) {
+        if(!mf_classic_is_key_found(target, sector, MfClassicKeyTypeA)) {
+            show_message(app, "Target keys differ", "Target needs matching sector A keys");
+            goto cleanup;
+        }
+        for(uint8_t offset = 0; offset < 4; offset++) {
+            if(!mf_classic_is_block_read(target, sector * 4 + offset)) {
+                show_message(app, "Target incomplete", "Target must be fully readable");
+                goto cleanup;
+            }
+        }
+    }
     if(memcmp(source_uid, target->block[0].data, 4) != 0) {
         show_message(app, "UID mismatch", "Clone needs same UID. Nothing written.");
         goto cleanup;
     }
+    for(uint8_t sector = 0; sector < 16; sector++) {
+        uint8_t trailer = sector * 4 + 3;
+        MfClassicSectorTrailer* sec_tr = (MfClassicSectorTrailer*)&target->block[trailer];
+        for(uint8_t offset = 0; offset < 3; offset++) {
+            uint8_t block = sector * 4 + offset;
+            if(block == 0) continue;
+            if(!mf_classic_is_allowed_access_data_block(
+                   sec_tr, block, MfClassicKeyTypeA, MfClassicActionDataWrite)) {
+                show_message(app, "Write protected", "Target data blocks not writable with key A");
+                goto cleanup;
+            }
+        }
+    }
     // Block 0 and sector trailers are never written. The target must already
     // have the source UID and matching authentication/access configuration.
+    uint8_t blocks_written = 0;
     for(uint8_t block = 1; block < 64; block++) {
         if(block % 4 == 3) continue;
+        if(memcmp(source->block[block].data, target->block[block].data, MF_CLASSIC_BLOCK_SIZE) == 0)
+            continue;
         uint8_t sector = block / 4;
         MfClassicKey key = mf_classic_get_key(source, sector, MfClassicKeyTypeA);
         MfClassicBlock payload = source->block[block];
@@ -305,29 +449,141 @@ static void write_clone(AppState* app) {
             show_message(app, "Verify failed", "Stop: written data did not read back");
             goto cleanup;
         }
+        blocks_written++;
     }
-    show_message(app, "Blocks verified", "Re-scan entire tag and test AMS");
+    furi_string_printf(app->message, "%u blocks verified.\nAMS acceptance unknown.", blocks_written);
+    show_message(app, "Data copied", furi_string_get_cstr(app->message));
 cleanup:
     mf_classic_free(target);
     nfc_free(nfc);
 }
 
+static void write_preview_button(GuiButtonType button, InputType type, void* context) {
+    if(type != InputTypeShort || button != GuiButtonTypeCenter) return;
+    write_clone(context);
+}
+
+static void show_write_preview(AppState* app) {
+    const MfClassicData* data = nfc_device_get_data(app->device, NfcProtocolMfClassic);
+    if(!app->loaded || !valid_bambu(data)) {
+        show_message(app, "No source", "Choose a saved Bambu tag");
+        return;
+    }
+    char material[24], color[32];
+    describe_filament(data, material, sizeof(material), color, sizeof(color));
+    size_t uid_len = 0;
+    const uint8_t* uid = nfc_device_get_uid(app->device, &uid_len);
+    furi_string_printf(
+        app->message, "Source: %s\nColor: %s\nUID: %02X%02X%02X%02X\nOwn same-UID target only",
+        material, color, uid_len == 4 ? uid[0] : 0, uid_len == 4 ? uid[1] : 0,
+        uid_len == 4 ? uid[2] : 0, uid_len == 4 ? uid[3] : 0);
+    widget_reset(app->write_preview);
+    widget_add_string_multiline_element(
+        app->write_preview, 64, 26, AlignCenter, AlignCenter, FontSecondary,
+        furi_string_get_cstr(app->message));
+    widget_add_button_element(
+        app->write_preview, GuiButtonTypeCenter, "Place target", write_preview_button, app);
+    view_dispatcher_switch_to_view(app->dispatcher, 4);
+    app->current_view = 4;
+}
+
+static void saved_callback(void* context, uint32_t index) {
+    AppState* app = context;
+    switch(index) {
+    case SavedView:
+        show_details(app);
+        break;
+    case SavedWrite:
+        show_write_preview(app);
+        break;
+    case SavedDelete: {
+        const char* path = furi_string_get_cstr(app->path);
+        if(strncmp(path, LIBRARY_DIR "/", strlen(LIBRARY_DIR) + 1) != 0 ||
+           !strstr(path, ".nfc")) {
+            show_message(app, "Delete failed", "Choose a saved tag first");
+            break;
+        }
+        DialogMessage* confirm = dialog_message_alloc();
+        dialog_message_set_header(confirm, "Delete saved tag?", 64, 2, AlignCenter, AlignTop);
+        dialog_message_set_text(confirm, "Remove this saved copy?", 64, 29, AlignCenter, AlignCenter);
+        dialog_message_set_buttons(confirm, "Cancel", NULL, "Delete");
+        DialogMessageButton answer = dialog_message_show(app->dialogs, confirm);
+        dialog_message_free(confirm);
+        if(answer != DialogMessageButtonRight) break;
+        bool removed = storage_common_remove(app->storage, path) == FSE_OK;
+        if(removed) {
+            app->loaded = false;
+            furi_string_reset(app->path);
+            view_dispatcher_switch_to_view(app->dispatcher, 0);
+            app->current_view = 0;
+        }
+        show_message(app, removed ? "Deleted" : "Delete failed",
+                     removed ? "Saved copy removed" : "Check SD card");
+        break;
+    }
+    }
+}
+
 static void menu_callback(void* context, uint32_t index) {
     AppState* app = context;
     switch(index) {
-    case MenuScan: start_scan(app); break;
-    case MenuSave: {
-        bool saved = save_current(app);
-        show_message(app, saved ? "Saved" : "Save failed",
-                     saved ? "Scan in filament library" : "Read a tag and check SD card");
+    case MenuRead:
+        app->clone_after_scan = false;
+        start_scan(app);
+        break;
+    case MenuWrite:
+        if(pick_file(app, LIBRARY_DIR, true)) {
+            app->last_scan_saved = true;
+            show_write_preview(app);
+        }
+        break;
+    case MenuClone:
+        app->clone_after_scan = true;
+        start_scan(app);
+        break;
+    case MenuLibrary:
+        if(pick_file(app, LIBRARY_DIR, true)) {
+            app->last_scan_saved = true;
+            show_details(app);
+        }
+        break;
+    case MenuSavedTags:
+        if(pick_file(app, LIBRARY_DIR, true)) {
+            app->last_scan_saved = true;
+            view_dispatcher_switch_to_view(app->dispatcher, 5);
+            app->current_view = 5;
+        }
+        break;
+    case MenuSettings:
+        view_dispatcher_switch_to_view(app->dispatcher, 3);
+        app->current_view = 3;
         break;
     }
-    case MenuImport: import_dump(app); break;
-    case MenuLibrary: if(pick_file(app, LIBRARY_DIR)) show_details(app); break;
-    case MenuDetails: show_details(app); break;
-    case MenuWrite: write_clone(app); break;
-    case MenuHelp:
-        show_message(app, "Reading tags", "Choose Scan spool, then hold a Bambu tag near Flipper");
+}
+
+static void settings_callback(void* context, uint32_t index) {
+    AppState* app = context;
+    switch(index) {
+    case SettingAutoSave:
+        app->auto_save = !app->auto_save;
+        if(store_settings(app)) {
+            submenu_change_item_label(app->settings_menu, SettingAutoSave,
+                                      app->auto_save ? "Auto save: ON" : "Auto save: OFF");
+        } else {
+            app->auto_save = !app->auto_save;
+            show_message(app, "Settings error", "Could not write to SD card");
+        }
+        break;
+    case SettingSaveCurrent:
+        app->last_scan_saved = save_current(app);
+        show_message(app, app->last_scan_saved ? "Saved" : "Save failed",
+                     app->last_scan_saved ? "Added to Saved Tags" : "Read tag or check SD card");
+        break;
+    case SettingImport:
+        import_dump(app);
+        break;
+    case SettingAbout:
+        show_message(app, "Bambu RFID", "v0.3 / GPL-3.0\nWriting is experimental");
         break;
     }
 }
@@ -337,6 +593,12 @@ static bool back_callback(void* context) {
     if(app->poller) {
         stop_scan(app);
         view_dispatcher_switch_to_view(app->dispatcher, 0);
+        app->current_view = 0;
+        return true;
+    }
+    if(app->current_view != 0) {
+        view_dispatcher_switch_to_view(app->dispatcher, 0);
+        app->current_view = 0;
         return true;
     }
     view_dispatcher_stop(app->dispatcher);
@@ -349,22 +611,35 @@ int32_t bambu_rfid_manager_app(void* arg) {
     memset(app, 0, sizeof(*app));
     app->dialogs = furi_record_open(RECORD_DIALOGS);
     app->storage = furi_record_open(RECORD_STORAGE);
+    load_settings(app);
     Gui* gui = furi_record_open(RECORD_GUI);
     app->device = nfc_device_alloc();
     app->path = furi_string_alloc();
     app->message = furi_string_alloc();
     app->menu = submenu_alloc();
+    app->settings_menu = submenu_alloc();
+    app->saved_menu = submenu_alloc();
     app->scan_view = widget_alloc();
+    app->write_preview = widget_alloc();
+    app->details_view = text_box_alloc();
+    text_box_set_font(app->details_view, TextBoxFontText);
     widget_add_string_multiline_element(
         app->scan_view, 64, 30, AlignCenter, AlignCenter, FontSecondary,
         "Scanning...\nHold spool tag\nnear Flipper\nBack to cancel");
-    submenu_add_item(app->menu, "Scan spool", MenuScan, menu_callback, app);
-    submenu_add_item(app->menu, "Save current scan", MenuSave, menu_callback, app);
-    submenu_add_item(app->menu, "Import NFC scan", MenuImport, menu_callback, app);
-    submenu_add_item(app->menu, "Filament library", MenuLibrary, menu_callback, app);
-    submenu_add_item(app->menu, "Tag information", MenuDetails, menu_callback, app);
-    submenu_add_item(app->menu, "Write/clone (EXP)", MenuWrite, menu_callback, app);
-    submenu_add_item(app->menu, "How to scan", MenuHelp, menu_callback, app);
+    submenu_add_item(app->menu, "Read RFID Tag", MenuRead, menu_callback, app);
+    submenu_add_item(app->menu, "Write RFID Tag", MenuWrite, menu_callback, app);
+    submenu_add_item(app->menu, "Clone RFID Tag", MenuClone, menu_callback, app);
+    submenu_add_item(app->menu, "Filament Library", MenuLibrary, menu_callback, app);
+    submenu_add_item(app->menu, "Saved Tags", MenuSavedTags, menu_callback, app);
+    submenu_add_item(app->menu, "Settings", MenuSettings, menu_callback, app);
+    submenu_add_item(app->settings_menu, app->auto_save ? "Auto save: ON" : "Auto save: OFF",
+                     SettingAutoSave, settings_callback, app);
+    submenu_add_item(app->settings_menu, "Save current tag", SettingSaveCurrent, settings_callback, app);
+    submenu_add_item(app->settings_menu, "Import NFC file", SettingImport, settings_callback, app);
+    submenu_add_item(app->settings_menu, "About", SettingAbout, settings_callback, app);
+    submenu_add_item(app->saved_menu, "View details", SavedView, saved_callback, app);
+    submenu_add_item(app->saved_menu, "Write this tag", SavedWrite, saved_callback, app);
+    submenu_add_item(app->saved_menu, "Delete tag", SavedDelete, saved_callback, app);
     app->dispatcher = view_dispatcher_alloc();
     view_dispatcher_set_event_callback_context(app->dispatcher, app);
     view_dispatcher_set_navigation_event_callback(app->dispatcher, back_callback);
@@ -372,14 +647,27 @@ int32_t bambu_rfid_manager_app(void* arg) {
     view_dispatcher_attach_to_gui(app->dispatcher, gui, ViewDispatcherTypeFullscreen);
     view_dispatcher_add_view(app->dispatcher, 0, submenu_get_view(app->menu));
     view_dispatcher_add_view(app->dispatcher, 1, widget_get_view(app->scan_view));
+    view_dispatcher_add_view(app->dispatcher, 2, text_box_get_view(app->details_view));
+    view_dispatcher_add_view(app->dispatcher, 3, submenu_get_view(app->settings_menu));
+    view_dispatcher_add_view(app->dispatcher, 4, widget_get_view(app->write_preview));
+    view_dispatcher_add_view(app->dispatcher, 5, submenu_get_view(app->saved_menu));
     view_dispatcher_switch_to_view(app->dispatcher, 0);
+    app->current_view = 0;
     view_dispatcher_run(app->dispatcher);
     view_dispatcher_remove_view(app->dispatcher, 0);
     view_dispatcher_remove_view(app->dispatcher, 1);
+    view_dispatcher_remove_view(app->dispatcher, 2);
+    view_dispatcher_remove_view(app->dispatcher, 3);
+    view_dispatcher_remove_view(app->dispatcher, 4);
+    view_dispatcher_remove_view(app->dispatcher, 5);
     stop_scan(app);
     view_dispatcher_free(app->dispatcher);
     widget_free(app->scan_view);
+    widget_free(app->write_preview);
+    text_box_free(app->details_view);
     submenu_free(app->menu);
+    submenu_free(app->settings_menu);
+    submenu_free(app->saved_menu);
     furi_string_free(app->message);
     furi_string_free(app->path);
     nfc_device_free(app->device);
